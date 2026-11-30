@@ -483,6 +483,14 @@ tr:last-child td{border-bottom:0}
           </div>
         </details>
         <div class="kpis" id="compKpis"></div>
+        <details class="compnote" id="compReview">
+          <summary>
+            <span class="cn-dot"></span><b>可信度联动与 PIA 判定</b>
+            <span class="cn-brief" id="compReviewBrief"></span>
+            <span class="cn-more">展开</span>
+          </summary>
+          <div class="cn-body" id="compReviewBody"></div>
+        </details>
         <div class="panel" style="margin-bottom:14px"><h4>实体分类与法条依据 <span id="compMeta"></span></h4>
           <div class="tablebox"><table><thead><tr>
             <th>实体 / 命中</th><th>数据分类</th><th>PIPL 口径</th><th>GB/T 35273 口径</th>
@@ -748,7 +756,8 @@ function renderAll(){
   const st=d.stats;
   $("scanMeta").textContent=`阈值 ${d.scan.min_confidence}`;
   $("funnel").innerHTML=[["候选",st.candidates],["淘汰",st.rejected_by_validator],
-    ["缺上下文",st.suppressed_no_context],["低置信",st.suppressed_low_confidence],
+    ["缺上下文",st.suppressed_no_context],["示例降权",st.example_context_penalized||0],
+    ["低置信",st.suppressed_low_confidence],
     ["白名单",st.whitelisted],["输出",f.length]].map(([k,n],i)=>
     `${i?'<span class="arw">→</span>':''}<span>${k} <b>${n}</b></span>`).join("");
 
@@ -813,13 +822,39 @@ function renderCompliance(d){
   const s=c.summary||{};
   $("compLevel").textContent=c.level_note||"";
   $("compVersion").textContent=c.version_note||"";
+  const assessed=!!s.review_assessed;
+  const sensN=assessed?(s.pipl_sensitive_confirmed_count||0):(s.pipl_sensitive_count||0);
+  const sensSub=assessed?`PIPL 第 28 条 · 全量 ${s.pipl_sensitive_count||0}`:"PIPL 第 28 条";
   $("compKpis").innerHTML=[
-    ["法定敏感个人信息",s.pipl_sensitive_count||0,"red","PIPL 第 28 条"],
+    ["法定敏感个人信息（确认）",sensN,"red",sensSub],
     ["国标敏感（口径更宽）",s.gb_sensitive_count||0,"orange","GB/T 35273 附录 B"],
     ["明确触发事前 PIA",(s.by_pia_trigger||{}).triggered||0,"red","第 55 条第（一）项"],
-    ["需人工判定的实体",s.needs_review_count||0,"","结合处理场景"]
+    ["待复核命中",s.review_pending_count||0,"","不计入确认数"]
   ].map(([l,n,cl,sub])=>`<div class="kpi ${cl}"><div class="lbl">${esc(l)}</div>
     <div class="num">${n}</div><div class="sub">${esc(sub)}</div></div>`).join("");
+  const rv=c.review||{},cov=c.coverage||{},pa=c.pia_assessment||{};
+  const covTxt=cov.complete===true?"完整":(cov.rule_entity_total?"存在缺口，须人工判定":"未评估");
+  $("compReviewBrief").textContent=assessed
+    ? `仅确认命中计入法定敏感统计 · 待复核 ${s.review_pending_count||0} 条 · 覆盖${covTxt}`
+    : (c.confidence_note||"");
+  const evLabels=rv.evidence_labels||{};
+  const evRows=Object.entries(rv.by_evidence_level||{}).map(([k,n])=>
+    `<span class="refchip">${esc(evLabels[k]||k)} ${n}</span>`).join(" ");
+  const bandLabels={high:"高",medium:"中",low:"低"};
+  const bandTxt=Object.entries(rv.by_confidence_band||{}).map(([k,n])=>
+    `${bandLabels[k]||k} ${n}`).join(" · ");
+  const piaRows=(pa.activities||[]).map(a=>
+    `<tr><td class="mono">${esc(a.item)}</td><td>${esc(a.activity)}</td>
+      <td>${esc(a.status_label)}</td></tr>`).join("");
+  $("compReviewBody").innerHTML=`<p>${esc(c.confidence_note||"")}</p>`+
+    (assessed?`<p class="dim">证据分布 ${evRows||"—"}；置信度 ${esc(bandTxt)||"—"}
+      （下限 ${rv.confidence_floor}，高分线 ${rv.high_confidence_floor}）。</p>`:"")+
+    `<p class="dim">覆盖度自检：规则表 ${cov.rule_entity_total||0} 类 / 映射表 ${cov.catalog_entity_total||0} 类，
+      未映射 ${(cov.rule_entities_unmapped||[]).length} 类；本次命中未收录 ${(cov.hit_entities_unmapped||[]).length} 类 ·
+      ${covTxt}。需人工判定实体类型 ${s.needs_review_count||0} 类。</p>
+     <p class="cmp-warn">${esc(pa.note||"")}</p>
+     <table><thead><tr><th>情形</th><th>处理活动</th><th>判定</th></tr></thead>
+       <tbody>${piaRows}</tbody></table>`;
   const ent=Object.entries(c.by_entity||{}), counts=(d.summary||{}).by_entity||{};
   ent.sort((a,b2)=>(counts[b2[0]]||0)-(counts[a[0]]||0));
   $("compMeta").textContent=`${ent.length} 类实体 · ${s.total||0} 条命中`;
@@ -835,7 +870,8 @@ function renderCompliance(d){
             ${v.action?`<div>处置：${esc(v.action)}</div>`:""}
           </div></details>` : "";
     return `<tr>
-      <td class="mono">${esc(k)}<br><span class="tiny dim">${counts[k]||0} 条</span></td>
+      <td class="mono">${esc(k)}<br><span class="tiny dim">${counts[k]||0} 条</span>
+        ${v.confirmed_hits!=null?`<div class="tiny dim">确认 ${v.confirmed_hits} · 待复核 ${v.review_pending_hits}</div>`:""}</td>
       <td><span class="badge ${C_PILL[v.data_category]||""}">${esc(v.data_category_label)}</span></td>
       <td>${esc(v.pipl_class)}</td><td>${esc(v.gb35273_class)}</td>
       <td><span class="badge ${P_PILL[v.pia_trigger]||""}">${esc(v.pia_label)}</span></td>
@@ -1097,7 +1133,8 @@ function resetView(){
   $("overviewBody").classList.add("hide");
   $("tabCount").textContent="0";
   ["kpis","riskBars","legend","batches","funnel","verifySummary","hotFiles","spread",
-   "diagBody","compKpis","compRows","compGaps","compLaws","compBaseline"].forEach(id=>$(id).innerHTML="");
+   "diagBody","compKpis","compRows","compGaps","compLaws","compBaseline",
+   "compReviewBrief","compReviewBody"].forEach(id=>$(id).innerHTML="");
   $("compEmpty").classList.remove("hide"); $("compBody").classList.add("hide");
   $("compBaselinePanel").classList.add("hide");
   $("donutNum").textContent="0";

@@ -115,7 +115,9 @@ def _payload(result: ScanResult, redact: bool) -> dict:
         d = f.to_dict()
         # 值指纹与脱敏无关，供跨次基线比对（不含明文）。
         d["fingerprint"] = BL.fingerprint(f)
-        d["compliance"] = COMP.annotate(f.entity)
+        # 逐条命中带上证据等级与复核状态：低置信 / 示例语境的弱线索显式标
+        # 「待复核」，避免被当成真实敏感数据直接做法定定性。
+        d["compliance"] = COMP.annotate_finding(f)
         st = BL.status_for(_baseline_of(result), f)
         if st:
             d["baseline_status"] = st
@@ -152,6 +154,8 @@ def _payload(result: ScanResult, redact: bool) -> dict:
             "suppressed": result.stats.suppressed,
             "suppressed_no_context": result.stats.suppressed_context,
             "suppressed_low_confidence": result.stats.suppressed_threshold,
+            "rejected_boundary": result.stats.rejected_boundary,
+            "example_context_penalized": result.stats.suppressed_example,
             "whitelisted": result.stats.whitelisted,
             # 容器扫描的可解释性：扫了几个条目、跳过了什么、预算有没有用尽。
             # 没有这几项，用户看到 0 命中时无法区分「没扫」和「扫了没发现」。
@@ -180,7 +184,8 @@ def _payload(result: ScanResult, redact: bool) -> dict:
             ],
         },
         "verification": result.verification,
-        "compliance": COMP.build_payload([f.entity for f in result.findings]),
+        "compliance": COMP.build_payload(
+            [f.entity for f in result.findings], findings=result.findings),
         "baseline": _baseline_public(result),
         "findings": findings,
         "rule_catalog": _rule_catalog(result),
@@ -202,7 +207,8 @@ CSV_HEADER = [
     "category", "entity", "rule_id", "value", "occurrences",
     "source", "line", "column", "remediation", "reasons", "context",
     "fingerprint", "data_category", "pipl_class", "gb35273_class",
-    "pia_trigger", "compliance_refs", "baseline_status",
+    "pia_trigger", "compliance_refs", "evidence_level", "review_status",
+    "compliance_note", "baseline_status",
 ]
 
 
@@ -234,6 +240,7 @@ def write_csv(result: ScanResult, path: Path, redact: bool = False) -> None:
         w.writerow(CSV_HEADER)
         for f in result.findings:
             c = COMP.for_entity(f.entity)
+            rev = COMP.review_finding(f)
             row = [
                 f.priority,
                 f.risk.value,
@@ -258,6 +265,9 @@ def write_csv(result: ScanResult, path: Path, redact: bool = False) -> None:
                 c.gb35273_class,
                 COMP.PIA_LABELS[c.pia_trigger],
                 "; ".join(COMP.ref_labels(c.refs)),
+                rev["evidence_level"],
+                rev["review_status"],
+                rev["compliance_note"],
                 BL.status_for(_baseline_of(result), f) or "",
             ]
             w.writerow([_csv_safe(x) for x in row])
@@ -329,6 +339,7 @@ def write_sarif(result: ScanResult, path: Path, redact: bool = False) -> None:
             else (f.normalized or f.value[:32])
         )
         comp = COMP.for_entity(f.entity)
+        rev = COMP.review_finding(f)
         st = BL.status_for(_baseline_of(result), f)
         results.append({
             "ruleId": f.rule_id,
@@ -358,6 +369,9 @@ def write_sarif(result: ScanResult, path: Path, redact: bool = False) -> None:
                 "liveness": VER.liveness_of(f),
                 "data_category": comp.data_category,
                 "pia_trigger": comp.pia_trigger,
+                "evidence_level": rev["evidence_level"],
+                "review_status": rev["review_status"],
+                "compliance_review_reasons": rev["review_reasons"],
                 **({"baseline_status": st} if st else {}),
             },
         })
@@ -411,19 +425,23 @@ def render_console(result: ScanResult, top: int = 20, redact: bool = False) -> s
     cat = "  ".join(f"{CATEGORY_LABEL.get(k, k)} {v}" for k, v in result.by_category.items())
     lines.append("类别分布  " + _c(cat if cat else "—", "dim"))
 
-    cp = COMP.build_payload([f.entity for f in result.findings])["summary"]
+    cp = COMP.build_payload([f.entity for f in result.findings],
+                            findings=result.findings)["summary"]
     if cp["total"]:
+        sens = (f"{cp['pipl_sensitive_confirmed_count']}/{cp['pipl_sensitive_count']}"
+                if cp["review_assessed"] else str(cp["pipl_sensitive_count"]))
         lines.append(
             _c("合规映射  ", "dim")
-            + f"法定敏感个人信息 {_c(str(cp['pipl_sensitive_count']), 'critical')}"
+            + f"法定敏感个人信息 {_c(sens, 'critical')}"
             f" · 国标敏感（口径更宽） {cp['gb_sensitive_count']}"
             f" · 组织凭据 {cp['credential_count']}"
             f" · 明确触发 PIA {_c(str(cp['by_pia_trigger']['triggered']), 'critical')}"
-            f" · 需人工复核 {cp['needs_review_count']}"
+            f" · 需人工判定实体 {cp['needs_review_count']}"
+            + (f" · 待复核命中 {cp['review_pending_count']}" if cp["review_assessed"] else "")
         )
         lines.append(
-            _c("  ⓘ 分类仅作线索，非法律结论；PIPL 第 28 条与 GB/T 35273 附录 B 口径不同，"
-               "详见报告「合规映射」章节", "dim")
+            _c("  ⓘ 法定敏感为「确认/全量」，低置信或示例语境命中已标待复核、不计入确认数；"
+               "PIPL 第 28 条与 GB/T 35273 附录 B 口径不同，分类仅作线索、非法律结论", "dim")
         )
     b = _baseline_of(result)
     if b:

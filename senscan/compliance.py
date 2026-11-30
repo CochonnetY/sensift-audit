@@ -369,7 +369,11 @@ def ref_labels(keys: tuple[str, ...]) -> list[str]:
 
 
 def annotate(entity: str) -> dict[str, Any]:
-    """逐条命中的合规标签（不含值，天然满足脱敏要求）。"""
+    """实体级合规标签（不含值，天然满足脱敏要求）。
+
+    这里只给「该类实体适用什么口径」，不判断某一条命中是否可信；逐条命中的
+    可信度联动见 annotate_finding()。中性字段置为 unassessed，保证结构一致。
+    """
     c = for_entity(entity)
     return {
         "data_category": c.data_category,
@@ -384,6 +388,175 @@ def annotate(entity: str) -> dict[str, Any]:
         "action": c.action,
         "needs_review": c.data_category == "unclassified" or "需人工" in c.pipl_class
                         or "需人工" in c.gb35273_class,
+        "evidence_level": "unassessed",
+        "evidence_label": EVIDENCE_LABELS["unassessed"],
+        "review_status": "unassessed",
+        "review_label": REVIEW_LABELS["unassessed"],
+        "review_reasons": [],
+        "confidence": None,
+        "confidence_band": "unassessed",
+        "example_context_penalized": False,
+        "compliance_note": "",
+    }
+
+
+# ---------------------------------------------------------------- 命中可信度联动
+#
+# 合规结论的可靠性取决于「这条命中是不是真的」。示例语境降权、占位值、低置信度
+# 的弱线索可能仍以低分留在结果里；若把它们直接计入「法定敏感个人信息」统计，
+# 评审会把 README 里的示例身份证当成真实数据去做 PIA 定性。因此逐条命中额外给出
+# 证据等级与复核状态，报告分「全量口径」与「确认口径」两套计数。
+#
+# 红线：这里只判断线索可靠性，**不改变**实体的法条归类；法条仍按实体给出，
+# 弱线索只是标注「结论待复核、不计入确认数」，绝不因此改挂或臆造条号。
+
+REVIEW_CONFIDENCE_FLOOR = 0.65   # 低于此值视为弱线索，归类结论待复核
+HIGH_CONFIDENCE_FLOOR = 0.85
+
+EVIDENCE_LABELS = {
+    "verified": "已校验（结构/数学证据）",
+    "corroborated": "有上下文佐证",
+    "format_only": "仅格式匹配",
+    "unassessed": "未评估",
+}
+REVIEW_LABELS = {
+    "confirmed": "可直接进入定性",
+    "needs_review": "待复核",
+    "unassessed": "未评估",
+}
+_VALIDATION_EVIDENCE = {
+    "checksum": "verified",
+    "context": "corroborated",
+    "format": "format_only",
+}
+# 与 detectors._score 写入 reasons 的文案保持一致，用于识别被防误报机制降权的命中
+_WEAK_REASON_MARKERS = ("示例/占位语境", "疑似占位/脱敏值")
+
+CONFIDENCE_NOTE = (
+    f"确认口径只计入置信度 ≥ {REVIEW_CONFIDENCE_FLOOR:.2f}、无示例/占位语境降权、"
+    "且实体已收录的命中；其余标注「待复核」，不计入法定敏感个人信息确认数。"
+    "全量口径仍按实体归类统计，供线索盘点使用。两套口径都不是法律结论。"
+)
+
+
+def review_finding(f: Any) -> dict[str, Any]:
+    """把单条命中的验证状态 / 置信度 / 降权理由翻译成合规复核结论（不含值）。"""
+    entity = str(getattr(f, "entity", "") or "")
+    validation = str(getattr(f, "validation", "format") or "format")
+    confidence = float(getattr(f, "confidence", 0.0) or 0.0)
+    reasons = tuple(getattr(f, "reasons", ()) or ())
+
+    evidence = _VALIDATION_EVIDENCE.get(validation, "format_only")
+    flags: list[str] = []
+    example_hit = any(m in r for r in reasons for m in _WEAK_REASON_MARKERS)
+    if example_hit:
+        flags.append("示例/占位语境降权")
+    if confidence < REVIEW_CONFIDENCE_FLOOR:
+        flags.append(f"置信度 {confidence:.2f} 低于 {REVIEW_CONFIDENCE_FLOOR:.2f}")
+    if for_entity(entity).data_category == "unclassified":
+        flags.append("实体未收录，法条须人工判定")
+
+    status = "needs_review" if flags else "confirmed"
+    band = ("high" if confidence >= HIGH_CONFIDENCE_FLOOR
+            else "medium" if confidence >= REVIEW_CONFIDENCE_FLOOR else "low")
+    note = (
+        "该命中为弱线索（" + "、".join(flags) + "），合规归类结论待复核，"
+        "不计入法定敏感个人信息确认数；请先确认该值是否为真实数据。"
+        if flags else "证据充分，可按本实体归类结论进入人工定性（仍非法律意见）。"
+    )
+    return {
+        "evidence_level": evidence,
+        "evidence_label": EVIDENCE_LABELS[evidence],
+        "review_status": status,
+        "review_label": REVIEW_LABELS[status],
+        "review_reasons": flags,
+        "confidence": round(confidence, 3),
+        "confidence_band": band,
+        "example_context_penalized": example_hit,
+        "compliance_note": note,
+    }
+
+
+def annotate_finding(f: Any) -> dict[str, Any]:
+    """逐条命中的合规标签：实体归类 + 该条命中的可信度联动。"""
+    out = dict(annotate(str(getattr(f, "entity", "") or "")))
+    rev = review_finding(f)
+    out.update(rev)
+    out["needs_review"] = bool(out["needs_review"]) or rev["review_status"] == "needs_review"
+    return out
+
+
+# ---------------------------------------------------------------- 按处理活动的 PIA 判定
+
+# PIPL 第 55 条五项触发情形。第（三）项是一项合并场景，不得拆成三类
+# （见 REFS["PIPL-55"]）。detectable=False 的项扫描器无法从文件判断，
+# 一律输出「需人工确认」，不给法律结论。
+PIA_ACTIVITIES: tuple[dict[str, Any], ...] = (
+    {"key": "sensitive_pi", "item": "第（一）项", "activity": "处理敏感个人信息",
+     "refs": ("PIPL-55", "PIPL-56", "PIPL-28"), "detectable": True},
+    {"key": "automated_decision", "item": "第（二）项", "activity": "利用个人信息进行自动化决策",
+     "refs": ("PIPL-55", "PIPL-56"), "detectable": False},
+    {"key": "entrust_share_disclose", "item": "第（三）项",
+     "activity": "委托处理个人信息、向其他个人信息处理者提供个人信息、公开个人信息（一项合并场景）",
+     "refs": ("PIPL-55", "PIPL-56"), "detectable": False},
+    {"key": "cross_border", "item": "第（四）项", "activity": "向境外提供个人信息",
+     "refs": ("PIPL-55", "PIPL-56", "MEA-5", "SCC-6"), "detectable": False},
+    {"key": "major_impact", "item": "第（五）项",
+     "activity": "其他对个人权益有重大影响的个人信息处理活动",
+     "refs": ("PIPL-55", "PIPL-56"), "detectable": False},
+)
+
+PIA_STATUS_LABELS = {
+    "triggered": "确认命中敏感个人信息，需事前 PIA",
+    "needs_review": "有线索但待复核",
+    "not_detected": "本次未检出，不代表不存在",
+    "needs_confirmation": "需人工确认处理活动",
+}
+
+
+def pia_assessment(sensitive_confirmed: int, sensitive_total: int,
+                   assessed: bool = True) -> dict[str, Any]:
+    """按处理活动输出 PIA 触发线索。只给线索，不代替 PIA 判定。"""
+    if not assessed:
+        first = "needs_confirmation"
+        first_basis = ("本次未做逐条可信度评估，无法从命中数判断第（一）项是否触发；"
+                       "须由合规人员结合处理活动确认。")
+    elif sensitive_confirmed > 0:
+        first = "triggered"
+        first_basis = (f"确认口径下有 {sensitive_confirmed} 条落入 PIPL 第 28 条法定敏感个人信息，"
+                       "若属正在处理的个人信息活动，第 55 条第（一）项要求事前 PIA。")
+    elif sensitive_total > 0:
+        first = "needs_review"
+        first_basis = (f"全量口径有 {sensitive_total} 条法定敏感个人信息线索，但均标注待复核；"
+                       "须先确认值真实性与处理活动，再判断是否触发。")
+    else:
+        first = "not_detected"
+        first_basis = "本次未检出法定敏感个人信息线索；不排除未覆盖的载体或处理活动。"
+
+    rows: list[dict[str, Any]] = []
+    for a in PIA_ACTIVITIES:
+        if a["detectable"]:
+            status, basis = first, first_basis
+            evidence = {"sensitive_confirmed": sensitive_confirmed,
+                        "sensitive_total": sensitive_total}
+        else:
+            status = "needs_confirmation"
+            basis = ("扫描器无法从文件判断该处理活动是否存在，须由合规人员结合业务场景确认；"
+                     "确认存在则第 55 条要求事前 PIA。")
+            evidence = {}
+        rows.append({
+            "key": a["key"], "item": a["item"], "activity": a["activity"],
+            "status": status, "status_label": PIA_STATUS_LABELS[status],
+            "basis": basis, "references": ref_labels(a["refs"]),
+            "evidence": evidence,
+        })
+    return {
+        "assessed": assessed,
+        "note": ("按 PIPL 第 55 条五项触发情形逐项列示线索，不构成 PIA 结论；"
+                 "第（三）项为一项合并场景，不可拆成三类。评估报告与处理记录"
+                 "按第 56 条至少保存三年。出境路径另见数据出境安全评估办法第 5 条、"
+                 "个人信息出境标准合同办法第 6 条。"),
+        "activities": rows,
     }
 
 
@@ -396,21 +569,90 @@ def legal_catalog() -> list[dict[str, str]]:
     ]
 
 
-def build_payload(entities: list[str]) -> dict[str, Any]:
-    """报告用可机读合规块。entities 为本次命中实体序列（可含重复）。"""
+def build_payload(entities: list[str], findings: list[Any] | None = None) -> dict[str, Any]:
+    """报告用可机读合规块。
+
+    entities 为本次命中实体序列（可含重复）。传入 findings 时额外输出逐条命中的
+    可信度联动、确认口径统计、覆盖度自检与按处理活动的 PIA 线索；不传时保持
+    纯实体归类口径，向后兼容（旧报告、控制台、测试桩都走这条路径）。
+    """
+    if findings is not None:
+        entities = [str(getattr(f, "entity", "") or "") for f in findings]
+
     by_cat: dict[str, int] = {}
     by_pia: dict[str, int] = {"triggered": 0, "conditional": 0, "not_applicable": 0}
     by_entity: dict[str, dict[str, Any]] = {}
+    hits_by_entity: dict[str, int] = {}
     for e in entities:
         c = for_entity(e)
         by_cat[c.data_category] = by_cat.get(c.data_category, 0) + 1
         by_pia[c.pia_trigger] = by_pia.get(c.pia_trigger, 0) + 1
+        hits_by_entity[e] = hits_by_entity.get(e, 0) + 1
         if e not in by_entity:
             by_entity[e] = annotate(e)
+
+    reviewed = [review_finding(f) for f in findings] if findings is not None else []
+    confirmed_by_cat: dict[str, int] = {}
+    by_status = {"confirmed": 0, "needs_review": 0}
+    by_evidence: dict[str, int] = {}
+    by_band = {"high": 0, "medium": 0, "low": 0}
+    confirmed_by_entity: dict[str, int] = {}
+    pending_by_entity: dict[str, int] = {}
+    example_count = 0
+    low_conf_count = 0
+
+    if findings is not None:
+        for e, rev in zip(entities, reviewed):
+            by_status[rev["review_status"]] += 1
+            lvl = rev["evidence_level"]
+            by_evidence[lvl] = by_evidence.get(lvl, 0) + 1
+            by_band[rev["confidence_band"]] += 1
+            if rev["example_context_penalized"]:
+                example_count += 1
+            if rev["confidence_band"] == "low":
+                low_conf_count += 1
+            if rev["review_status"] == "confirmed":
+                cat = for_entity(e).data_category
+                confirmed_by_cat[cat] = confirmed_by_cat.get(cat, 0) + 1
+                confirmed_by_entity[e] = confirmed_by_entity.get(e, 0) + 1
+            else:
+                pending_by_entity[e] = pending_by_entity.get(e, 0) + 1
+
+    # by_entity 补命中数：确认口径让「该实体有多少条能直接定性」可机读
+    for e, block in by_entity.items():
+        block["hits"] = hits_by_entity.get(e, 0)
+        block["confirmed_hits"] = (confirmed_by_entity.get(e, 0)
+                                   if findings is not None else None)
+        block["review_pending_hits"] = (pending_by_entity.get(e, 0)
+                                        if findings is not None else None)
+
+    assessed = findings is not None
+    pipl_all = by_cat.get("pipl_sensitive", 0)
+    pipl_conf = confirmed_by_cat.get("pipl_sensitive", 0)
+    gb_all = by_cat.get("gb_sensitive", 0)
+    gb_conf = confirmed_by_cat.get("gb_sensitive", 0)
+
+    # 覆盖度自检：本次命中实体是否都有归类 + 规则表实体是否全部收录
+    from .rules import RULES  # 延迟导入，避免顶层循环
+    rule_ents = {r.entity for r in RULES}
+    unmapped_rule = sorted(rule_ents - set(ENTITY_MAP))
+    unmapped_hits = sorted({e for e in entities if e not in ENTITY_MAP})
+    coverage = {
+        "note": "自检：命中实体是否都有法条归类，以及规则表实体是否全部收录于映射表；未收录项禁止推定法条适用。",
+        "catalog_entity_total": len(ENTITY_MAP),
+        "rule_entity_total": len(rule_ents),
+        "rule_entities_unmapped": unmapped_rule,
+        "hit_entity_total": len(hits_by_entity),
+        "hit_entities_unmapped": unmapped_hits,
+        "unmapped_hit_count": sum(hits_by_entity.get(e, 0) for e in unmapped_hits),
+        "complete": not unmapped_rule and not unmapped_hits,
+    }
+
     return {
         "version_note": VERSION_NOTE,
         "disclaimer": DISCLAIMER,
         "level_note": LEVEL_NOTE,
+        "confidence_note": CONFIDENCE_NOTE,
         "legal_catalog": legal_catalog(),
         "data_categories": DATA_CATEGORIES,
         "pia_labels": PIA_LABELS,
@@ -418,18 +660,41 @@ def build_payload(entities: list[str]) -> dict[str, Any]:
             "total": len(entities),
             "by_data_category": by_cat,
             "by_pia_trigger": by_pia,
-            "pipl_sensitive_count": by_cat.get("pipl_sensitive", 0),
-            "gb_sensitive_count": by_cat.get("gb_sensitive", 0),
+            "pipl_sensitive_count": pipl_all,
+            "gb_sensitive_count": gb_all,
             "credential_count": by_cat.get("credential", 0),
             "needs_review_count": sum(1 for v in by_entity.values() if v["needs_review"]),
+            # 确认口径（未传 findings 时为 None，表示未评估）
+            "review_assessed": assessed,
+            "confirmed_total": by_status["confirmed"] if assessed else None,
+            "pipl_sensitive_confirmed_count": pipl_conf if assessed else None,
+            "gb_sensitive_confirmed_count": gb_conf if assessed else None,
+            "confirmed_by_data_category": confirmed_by_cat if assessed else None,
+            "review_pending_count": by_status["needs_review"] if assessed else None,
+            "low_confidence_count": low_conf_count if assessed else None,
+            "example_context_count": example_count if assessed else None,
         },
         "by_entity": by_entity,
+        "review": {
+            "confidence_floor": REVIEW_CONFIDENCE_FLOOR,
+            "high_confidence_floor": HIGH_CONFIDENCE_FLOOR,
+            "evidence_labels": EVIDENCE_LABELS,
+            "review_labels": REVIEW_LABELS,
+            "by_status": by_status if assessed else {"confirmed": None, "needs_review": None},
+            "by_evidence_level": by_evidence if assessed else {},
+            "by_confidence_band": by_band if assessed else {},
+        },
+        "coverage": coverage,
+        "pia_assessment": pia_assessment(pipl_conf, pipl_all, assessed=assessed),
         "gaps": list(GAPS),
     }
 
 
 __all__ = [
     "REFS", "DATA_CATEGORIES", "ENTITY_MAP", "PIA_LABELS", "GAPS",
-    "VERSION_NOTE", "DISCLAIMER", "LEVEL_NOTE",
-    "for_entity", "annotate", "legal_catalog", "build_payload", "ref_labels",
+    "VERSION_NOTE", "DISCLAIMER", "LEVEL_NOTE", "CONFIDENCE_NOTE",
+    "REVIEW_CONFIDENCE_FLOOR", "HIGH_CONFIDENCE_FLOOR",
+    "EVIDENCE_LABELS", "REVIEW_LABELS", "PIA_ACTIVITIES", "PIA_STATUS_LABELS",
+    "for_entity", "annotate", "annotate_finding", "review_finding",
+    "legal_catalog", "build_payload", "ref_labels", "pia_assessment",
 ]

@@ -46,9 +46,11 @@ class ScanStats:
     bytes_read: int = 0
     candidates: int = 0
     rejected: int = 0
+    rejected_boundary: int = 0        # 二进制抽串跨行拼接被拦
     suppressed: int = 0
     suppressed_context: int = 0     # 因缺少上下文关键词被压制
     suppressed_threshold: int = 0   # 因置信度低于阈值被压制
+    suppressed_example: int = 0     # 示例/占位语境降权（可能仍保留，见 reasons）
     whitelisted: int = 0
     container_entries: int = 0
     locale_entries: int = 0        # 按翻译资源降权处理的条目数
@@ -59,9 +61,11 @@ class ScanStats:
         """把单文件/单数据源的子统计并进总量。"""
         self.candidates += sub.get("candidates", 0)
         self.rejected += sub.get("rejected", 0)
+        self.rejected_boundary += sub.get("rejected_boundary", 0)
         self.suppressed += sub.get("suppressed", 0)
         self.suppressed_context += sub.get("suppressed_context", 0)
         self.suppressed_threshold += sub.get("suppressed_threshold", 0)
+        self.suppressed_example += sub.get("suppressed_example", 0)
 
 
 @dataclass(slots=True)

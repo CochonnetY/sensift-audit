@@ -78,7 +78,10 @@ STRONG_VALIDATORS = frozenset({
     "der_private", "der_public", "der_key",
 })
 
-
+# 「这是示例/占位」的语境信号收敛到 utils.example_context_hit 里统一维护。
+# 早期版本把 sample / todo / 样例 / 占位 这类泛词直接塞进词表，实测会误伤
+# `sample_rate=0.1 api_key=真值`、`TODO-1234 password=真值`、`样例数量=3`
+# 这些高频真实日志——降权制造漏报比误报更糟，因此只保留明确的示例短语。
 _ASCII_WORD_BOUNDARY = r"(?a:\b)"
 
 
@@ -338,7 +341,14 @@ def _normalize(entity: str, value: str) -> str:
 # ---------------------------------------------------------------- 打分
 
 
-def _score(rule: Rule, value: str, ctx_kw: str | None, bonus_hits: list[str]) -> tuple[float, list[str]]:
+# 示例语境降权幅度：把 0.88~0.95 的纯格式前缀 token 压到默认阈值 0.55 以下，
+# 但强校验通过（PEM/JWT/身份证/Luhn/DER）的命中豁免——它们有数学或结构证据，
+# 不会是随手写进文档的示例值。降权而非硬丢，调低 -m 时弱线索仍可复核。
+EXAMPLE_CONTEXT_PENALTY = 0.42
+
+
+def _score(rule: Rule, value: str, ctx_kw: str | None, bonus_hits: list[str],
+           example_cue: str | None = None) -> tuple[float, list[str]]:
     reasons: list[str] = [f"规则 {rule.id}"]
     score = rule.base_confidence
 
@@ -352,6 +362,10 @@ def _score(rule: Rule, value: str, ctx_kw: str | None, bonus_hits: list[str]) ->
     elif rule.no_context_penalty:
         score -= rule.no_context_penalty
         reasons.append("无字段名佐证（降权）")
+
+    if example_cue:
+        score -= EXAMPLE_CONTEXT_PENALTY
+        reasons.append(f"示例/占位语境「{example_cue}」（降权）")
 
     if U.looks_placeholder(value):
         score -= 0.55
@@ -456,7 +470,8 @@ def _new_stats(stats: dict | None) -> dict:
     if stats is None:
         stats = {}
     for key in ("candidates", "rejected", "rejected_context", "rejected_boundary",
-                "suppressed", "suppressed_context", "suppressed_threshold", "skipped_rules"):
+                "suppressed", "suppressed_context", "suppressed_threshold",
+                "suppressed_example", "skipped_rules"):
         stats.setdefault(key, 0)
     return stats
 
@@ -520,8 +535,16 @@ def _evaluate(rule: Rule, m: re.Match[str], text: str, stats: dict,
         return None
 
     bonus_hits = [n for n in rule.bonus_validators if VALIDATORS.get(n) and _validate(n, value)]
-    score, reasons = _score(rule, value, ctx_kw, bonus_hits)
 
+    # 示例语境只对「无强结构证据」的命中降权。有数学/结构校验（Luhn、PEM、
+    # JWT、身份证、DER）的真凭据不会是文档随手写的示例，豁免以免误伤召回。
+    example_cue = None
+    if not any(v in STRONG_VALIDATORS for v in rule.validators):
+        example_cue = U.example_context_hit(text, span_start, span_end, window=64)
+    score, reasons = _score(rule, value, ctx_kw, bonus_hits, example_cue)
+
+    if example_cue:
+        stats["suppressed_example"] += 1
     if score < min_confidence:
         stats["suppressed"] += 1
         stats["suppressed_threshold"] += 1

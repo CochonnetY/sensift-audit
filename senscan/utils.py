@@ -474,6 +474,78 @@ _TEMPLATE_PATTERNS = (
     re.compile(r"\*{3,}"),                  # ******
 )
 
+# 值捕获会把右花括号当分隔符吃掉：`password = "${DB_PASSWORD}"` 落到规则里
+# 变成 `${DB_PASSWORD`（`}` 在 password-inline 的字符类里是排除项），`{{...}}`
+# 同理。闭合写法已被上面的正则挡住，这里补「只有起始符、没有闭合」的半截模板。
+# 真凭据不会以这些序列起头。
+_TEMPLATE_OPEN = ("${", "{{", "#{", "<%", "{%-", "{{-")
+
+# 顺序 / 键盘串（只放字母与键盘行，刻意不放数字表）：真实手机号
+# 13912345678、真实密钥 LTAI... 里都含 12345678 / abcd 这类递增片段，
+# 数字顺序表一进去就大面积误伤。数字递增改由判据②的「整串短单元重复」覆盖。
+_SEQ_TABLE = (
+    "abcdefghijklmnopqrstuvwxyz", "zyxwvutsrqponmlkjihgfedcba",
+    "fedcbazyxwvutsrqponmlkjihgfedcba",  # 逆序字母表带前导段的常见示例写法
+    "qwertyuiopasdfghjklzxcvbnm", "mnbvcxzlkjhgfdsapoiuytrewq",
+    "qwertyuiop", "asdfghjkl", "zxcvbnm",
+)
+
+
+def is_sequential(v: str, min_run: int = 8, min_ratio: float = 0.70) -> bool:
+    """值是否由顺序/键盘串主导（示例值、假凭据）。真高熵串不会命中。
+
+    只认两种「整体就是顺序串」的形状，覆盖值主体（≥ min_ratio）才算：
+    ① 值从开头起就是某字母/键盘顺序表的连续子串（或从其任意位起），且达标；
+    ② 短单元整串重复 3 次以上（1234567890×3、abcabcabc…），补
+       looks_placeholder 里 {1,4} 周期判据的缺口。
+    刻意只从值开头判定：`sk-proj-abcdefgh…` 这类真凭据形状的值，载荷里带
+    一段字母表顺序串，若允许「任意位置最长段」就会把它误伤成占位值。
+    长值（>96）直接跳过：PEM / DER 这类真凭据不可能整体是顺序串。
+    """
+    low = v.lower()
+    n = len(low)
+    if n < min_run or n > 96:
+        return False
+    need = max(min_run, int(n * min_ratio))
+    # ① 从值开头起、落在某顺序表连续子串里的最长段
+    best = 0
+    for seq in _SEQ_TABLE:
+        L = len(seq)
+        for s in range(L):
+            k = 0
+            while s + k < L and k < n and low[k] == seq[s + k]:
+                k += 1
+            if k > best:
+                best = k
+    if best >= need:
+        return True
+    # ② 短单元重复（周期 1..16，允许尾部残缺）
+    for p in range(1, 17):
+        reps = n // p
+        if reps >= 3 and low == (low[:p] * reps + low[:n % p]):
+            return True
+    return False
+
+
+# 驼峰/大写边界拼起来的「提示语」占位词组：PleaseEnterYourDeviceName、
+# EnterYourDeviceNameHere、YourDeviceNameGoesHere、SelectADeviceFromTheList。
+# 只收明确的提示/占位词，避免把 livingRoomSensor 这类真设备名误判。
+_PHRASE_WORDS = frozenset({
+    "please", "enter", "input", "select", "choose", "click", "type",
+    "your", "here", "goes", "sample", "example", "placeholder", "insert",
+    "fill", "dummy", "replace", "changeme", "hint",
+})
+
+
+def is_placeholder_phrase(v: str) -> bool:
+    """可读英文提示语驼峰词组（≥3 个单词、含 ≥1 个提示词）。"""
+    if len(v) < 12 or not v.isalpha():
+        return False
+    words = [w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", v) if w]
+    if len(words) < 3:
+        return False
+    return any(w in _PHRASE_WORDS for w in words)
+
 
 @lru_cache(maxsize=16384)
 def looks_placeholder(v: str) -> bool:
@@ -498,6 +570,15 @@ def looks_placeholder(v: str) -> bool:
         return True
     # 六个模板正则逐个跑很贵，先看有没有模板特征字符再决定
     if any(c in v for c in "${<%*") and any(p.search(v) for p in _TEMPLATE_PATTERNS):
+        return True
+    # 半截模板起始符（闭合符被值捕获吃掉）：${DB_PASSWORD / {{db_password
+    if v.startswith(_TEMPLATE_OPEN):
+        return True
+    # 顺序串 / 键盘串 / 递增递减：abcdefgh…、12345678…、qwerty…、fedcba…
+    if is_sequential(v):
+        return True
+    # 可读英文提示语驼峰词组：PleaseEnterYourDeviceName / YourDeviceNameGoesHere
+    if is_placeholder_phrase(v):
         return True
     # 比例判据只适用于短串：1024 字符的 PEM 私钥含 60+ 种字符，比例也只有 0.06，
     # 会被误判成占位值扣 0.55 分——真私钥因此被阈值丢掉，只剩 BEGIN 头的弱命中。
@@ -753,6 +834,53 @@ def numeric_field_hit(text: str, start: int, end: int, window: int = 96) -> bool
     if not quoted and _JSON_KEY_RE.search(seg):
         return True
     return False
+
+
+# ---------------------------------------------------------------- 示例语境
+#
+# 文档/README/配置模板里的凭据示例是最大一类误报：值本身高熵、形状完全合法，
+# only 靠周围文字能识别。这里刻意只收「明确说明这是示例」的短语，不用
+# sample / todo / 样例 / 占位 这类泛词——真实日志里 `sample_rate=0.1`、
+# `TODO-1234`、`样例数量=3`、`placeholder_for_key` 满地都是，一收就漏报。
+_EXAMPLE_CUES: tuple[str, ...] = (
+    "e.g.", "for example", "example:", "example only", "example value",
+    "sample config", "sample configuration", "dummy value", "(dummy",
+    "replace with", "your own", "insert your", "your_api_key", "your_secret",
+    "示例：", "示例:", "举例：", "举例:", "例如：", "请替换", "替换为",
+)
+# 命中值紧邻左侧若是这些「编号/统计/键名」形态，即便旁边有示例词也不降权：
+# 它们是真实日志字段，不是文档说明。
+_EXAMPLE_CUE_NEGATIVE = re.compile(
+    r"(?i)(?:sample[_\- ]?rate|sampling|sample[_\- ]?count|placeholder[_\-]|"
+    r"todo[_\-]?\d|样例数量|样例数|示例值[=:]|示例[_\-]?id)"
+)
+
+
+def example_context_hit(text: str, start: int, end: int, window: int = 64) -> str | None:
+    """在命中值左右同行窗口内找「这是示例」的明确短语；找到返回该短语。
+
+    与 context_hit 的区别：这是对**降权**用的反证，必须比提权更保守，
+    宁可放过也不误伤真凭据。只看左右两侧（排除命中值本身），并要求
+    左邻不是 sample_rate / TODO-1234 / 样例数量 这类真实字段。
+    """
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end == -1:
+        line_end = len(text)
+    lo = max(line_start, start - window)
+    hi = min(line_end, end + window)
+    left, right = text[lo:start], text[end:hi]
+    if _JSON_KEY_IN_TEXT_RE.search(text, lo, hi):
+        left = _FIELD_SEP_RE.split(left)[-1]
+        right = _FIELD_SEP_RE.split(right)[0]
+    piece = (left + " " + right)
+    if _EXAMPLE_CUE_NEGATIVE.search(piece):
+        return None
+    low = piece.lower()
+    for cue in _EXAMPLE_CUES:
+        if cue.lower() in low:
+            return cue
+    return None
 
 
 # ---------------------------------------------------------------- 位置换算

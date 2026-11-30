@@ -198,8 +198,13 @@ def _compliance_section(result: ScanResult) -> str:
     """合规映射章节：只讲线索归类，不给法律结论。"""
     if not result.findings:
         return ""
-    cp = COMP.build_payload([f.entity for f in result.findings])
+    cp = COMP.build_payload([f.entity for f in result.findings],
+                            findings=result.findings)
     sm = cp["summary"]
+    assessed = sm["review_assessed"]
+    sens_n = (sm["pipl_sensitive_confirmed_count"] if assessed
+              else sm["pipl_sensitive_count"])
+    sens_sub = f' · 全量 {sm["pipl_sensitive_count"]}' if assessed else ""
     out = [
         '<h2>合规映射（线索归类 · 非法律结论）</h2>',
         f'<div class="cnotice"><b>口径与效力</b>：{_e(cp["level_note"])} '
@@ -209,14 +214,14 @@ def _compliance_section(result: ScanResult) -> str:
         'GB/T 35273-2020 附录 B 表 B.1 范围更宽，另含电话号码、邮箱及口令、系统账号。'
         '<b>两者不得直接等同</b>；凭据类通常是组织资产，不硬套个人信息主体权利条款。</div>',
         '<div class="ckpis">',
-        f'<div class="ckpi"><div class="n hot">{sm["pipl_sensitive_count"]}</div>'
-        '<div class="l">法定敏感个人信息（PIPL 第 28 条）</div></div>',
+        f'<div class="ckpi"><div class="n hot">{sens_n}</div>'
+        f'<div class="l">法定敏感个人信息（确认口径 · PIPL 第 28 条{sens_sub}）</div></div>',
         f'<div class="ckpi"><div class="n">{sm["gb_sensitive_count"]}</div>'
         '<div class="l">国标口径敏感（附录 B，宽于法律）</div></div>',
         f'<div class="ckpi"><div class="n hot">{sm["by_pia_trigger"]["triggered"]}</div>'
         '<div class="l">明确触发事前 PIA（第 55 条第（一）项）</div></div>',
-        f'<div class="ckpi"><div class="n">{sm["needs_review_count"]}</div>'
-        '<div class="l">需人工判定的实体类型</div></div>',
+        f'<div class="ckpi"><div class="n">{sm["review_pending_count"] or 0}</div>'
+        '<div class="l">待复核命中（不计入确认数）</div></div>',
         '</div>',
         '<table class="ctab"><thead><tr>'
         '<th>实体 / 命中数</th><th>数据分类</th><th>PIPL 口径</th>'
@@ -228,10 +233,14 @@ def _compliance_section(result: ScanResult) -> str:
                             key=lambda kv: (-counts.get(kv[0], 0), kv[0])):
         n = counts.get(entity, 0)
         pill = _PILL.get(c["data_category"], "unk")
+        review_line = (
+            f'<div class="refs">确认 {c["confirmed_hits"]} · 待复核 {c["review_pending_hits"]}</div>'
+            if c.get("confirmed_hits") is not None else ""
+        )
         out.append(
             '<tr>'
             f'<td><span class="mono">{_e(entity)}</span><br>'
-            f'<span class="dim">命中 {n}</span></td>'
+            f'<span class="dim">命中 {n}</span>{review_line}</td>'
             f'<td><span class="pill {pill}">{_e(c["data_category_label"])}</span>'
             f'<div class="refs">{_e(COMP.DATA_CATEGORIES[c["data_category"]]["basis"])}</div></td>'
             f'<td>{_e(c["pipl_class"])}</td>'
@@ -245,6 +254,54 @@ def _compliance_section(result: ScanResult) -> str:
             + '</td></tr>'
         )
     out.append('</tbody></table>')
+
+    # 可信度联动 + 覆盖度自检：默认折叠，不占常驻篇幅
+    rev = cp["review"]
+    cov = cp["coverage"]
+    if assessed:
+        band_label = {"high": "高", "medium": "中", "low": "低"}
+        ev_rows = "".join(
+            f'<li><b>{_e(COMP.EVIDENCE_LABELS.get(k, k))}</b> {v} 条</li>'
+            for k, v in rev["by_evidence_level"].items()
+        )
+        band_rows = "、".join(
+            f"{band_label.get(k, k)} {v}" for k, v in rev["by_confidence_band"].items()
+        )
+        out.append(
+            '<details class="notes" style="margin-top:14px"><summary>可信度联动与覆盖度自检'
+            f'（确认 {sm["confirmed_total"]} / 待复核 {sm["review_pending_count"]}）</summary>'
+            f'<p class="hint">{_e(cp["confidence_note"])}</p>'
+            f'<ul class="claws">{ev_rows}</ul>'
+            f'<p class="dim">置信度分布：{_e(band_rows)}；下限 {rev["confidence_floor"]}，'
+            f'高分线 {rev["high_confidence_floor"]}。'
+            '判定为「待复核」的原因：低置信 / 示例占位语境 / 未收录实体。</p>'
+            f'<p class="dim">覆盖度自检：规则表 {cov["rule_entity_total"]} 类实体 / '
+            f'映射表 {cov["catalog_entity_total"]} 类，未映射 {len(cov["rule_entities_unmapped"])} 类；'
+            f'本次命中未收录实体 {len(cov["hit_entities_unmapped"])} 类'
+            f'（{cov["unmapped_hit_count"]} 条）。'
+            f'{_e("完整" if cov["complete"] else "存在缺口，须人工判定")}。'
+            f'需人工判定的实体类型 {sm["needs_review_count"]} 类。</p>'
+            '</details>'
+        )
+
+    # 按处理活动的 PIA 判定：PIPL 第 55 条五项，默认折叠
+    pa = cp["pia_assessment"]
+    pia_pill = {"triggered": "pia-y", "needs_review": "pia-c"}
+    pia_rows = "".join(
+        f'<tr><td>{_e(a["item"])}</td><td>{_e(a["activity"])}</td>'
+        f'<td><span class="pill {pia_pill.get(a["status"], "pia-n")}">'
+        f'{_e(a["status_label"])}</span></td>'
+        f'<td>{_e(a["basis"])}'
+        f'<div class="refs">条款：{_e("；".join(a["references"]) or "—")}</div></td></tr>'
+        for a in pa["activities"]
+    )
+    out.append(
+        '<details class="notes" style="margin-top:14px"><summary>按处理活动的 PIA 判定'
+        f'（PIPL 第 55 条五项 · {"已评估" if pa["assessed"] else "未评估"}）</summary>'
+        f'<p class="hint">{_e(pa["note"])}</p>'
+        '<table class="ctab"><thead><tr><th>情形</th><th>处理活动</th><th>判定</th>'
+        '<th>依据与条款</th></tr></thead><tbody>' + pia_rows + '</tbody></table></details>'
+    )
 
     out.append(
         '<details class="notes" style="margin-top:14px"><summary>法条目录（'
@@ -404,6 +461,10 @@ def _rows(result: ScanResult, redact: bool, bases: list[str]) -> str:
         # 列表/悬浮提示用纯文本，⟦⟧ 边界标记只在详情和 JSON/CSV 里保留
         ctx_plain = ctx.replace(U.HIT_OPEN, "").replace(U.HIT_CLOSE, "")
         trip_chip = '<span class="trip-chip">三元组</span>' if f.extra.get("iot_triplet") else ""
+        rev = COMP.review_finding(f)
+        review_txt = (rev["evidence_label"] + " · " + rev["review_label"]
+                      + ("：" + "、".join(rev["review_reasons"])
+                         if rev["review_reasons"] else ""))
         v = f.extra.get("verification")
         vblock = ""
         if isinstance(v, dict):
@@ -431,6 +492,7 @@ def _rows(result: ScanResult, redact: bool, bases: list[str]) -> str:
             f'<td class="val"><code>{_e(_value_display(f, redact))}</code>'
             f'<details><summary>详情</summary>'
             f'<div class="dbody"><p class="dlabel">判定依据</p><ul class="reasons">{reasons}</ul>'
+            f'<p class="dlabel">合规线索</p><p>{_e(review_txt)}</p>'
             + vblock +
             f'<p class="dlabel">建议</p><p>{_e(f.remediation or "确认是否属敏感数据")}</p>'
             f'<p class="dlabel">原文（高亮部分＝命中值）</p>'
