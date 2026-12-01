@@ -547,6 +547,34 @@ def is_placeholder_phrase(v: str) -> bool:
     return any(w in _PHRASE_WORDS for w in words)
 
 
+# 写在「值内部」的占位词元：dt_YOUR_TOKEN_HERE / your-secret-here / CHANGE_ME。
+# 这类值常带前缀或分隔符，startswith 与 isalpha() 两道判据都够不着，
+# 而它长得完全符合 token 形态（8~64 位 [A-Za-z0-9_-]），会被 iot-device-secret
+# 一类规则按 0.9+ 报出来。真凭据是随机串，不会拼出两个独立英文占位词。
+_PLACEHOLDER_TOKENS = frozenset({
+    "your", "here", "change", "replace", "example", "sample",
+    "dummy", "fake", "placeholder", "insert", "fill", "todo",
+    "xxx", "redacted",
+})
+_VALUE_SEP = re.compile(r"[_\-.]+")
+
+
+def has_placeholder_segment(v: str) -> bool:
+    """值按 _ / - / . 切段后含 ≥2 个占位词元，或整值等于占位词。
+
+    刻意要求「≥2 段」而不是「≥1 段」：`my-token-2026` 这种单段占位词
+    在真实变量名里不算罕见，命中两段才足以说明是人工编的示例。
+    """
+    if len(v) < 8 or len(v) > 96:
+        return False
+    parts = [p for p in _VALUE_SEP.split(v.lower()) if p]
+    if len(parts) < 2:
+        return False
+    if "".join(parts) in _PLACEHOLDER_WORDS:
+        return True
+    return sum(1 for p in parts if p in _PLACEHOLDER_TOKENS) >= 2
+
+
 @lru_cache(maxsize=16384)
 def looks_placeholder(v: str) -> bool:
     """识别文档示例值、脱敏值、模板变量——这是降噪的第一道闸。
@@ -579,6 +607,9 @@ def looks_placeholder(v: str) -> bool:
         return True
     # 可读英文提示语驼峰词组：PleaseEnterYourDeviceName / YourDeviceNameGoesHere
     if is_placeholder_phrase(v):
+        return True
+    # 值内部分段占位词：dt_YOUR_TOKEN_HERE / CHANGE_ME / your-secret-here
+    if has_placeholder_segment(v):
         return True
     # 比例判据只适用于短串：1024 字符的 PEM 私钥含 60+ 种字符，比例也只有 0.06，
     # 会被误判成占位值扣 0.55 分——真私钥因此被阈值丢掉，只剩 BEGIN 头的弱命中。

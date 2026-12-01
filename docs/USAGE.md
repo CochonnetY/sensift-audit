@@ -195,7 +195,7 @@ senscan ./release/app-release.apk -o out --verify-local
 **防误报有四层**（从值到语境，逐层收紧）：
 
 1. **硬校验**：Luhn、GB 11643 身份证、JWT header 解析、PEM 密钥体、DER 结构前缀、连接串口令非占位。不过即丢弃。
-2. **占位值识别**：`${DB_PASSWORD` 这类半截模板、`abcdefgh…`/`12345678…`/`qwerty…` 顺序与键盘串、`PleaseEnterYourDeviceName` 这类驼峰提示语文案，一律按示例值丢弃。真高熵凭据不会命中这些形状。
+2. **占位值识别**：`${DB_PASSWORD` 这类半截模板、`abcdefgh…`/`12345678…`/`qwerty…` 顺序与键盘串、`PleaseEnterYourDeviceName` 这类驼峰提示语文案、`dt_YOUR_TOKEN_HERE` / `CHANGE_ME` / `your-secret-here` 这类**写在值内部**的占位词（按 `_ - .` 切段后 ≥2 段是占位词才判，`my-token-2026` 这类单段变量名不误伤），一律按示例值丢弃。真高熵凭据不会命中这些形状。
 3. **示例语境降权**：命中值左右同行出现 `e.g.` / `for example` / `示例：` / `请替换` / `replace with` / `your_api_key` 等明确示例短语时，对**无强结构证据**的命中扣 0.42 分压到阈值下。真私钥、JWT、身份证、Luhn 卡号等「已校验」命中豁免，不会因写在 README 里而漏报。词表刻意排除 `sample_rate` / `TODO-1234` / `样例数量` 这类真实日志高频词，避免降权制造漏报。
 4. **字段语义反证**：`size` / `timestamp` 等数值字段里的 11 位数字、裸 JSON 数字、无设备语境的 UUID/hash，均被压制。
 
@@ -701,7 +701,9 @@ Using device triplet: PK=..., DN=..., DS=...          ← 两字母缩写
 |---|---|---|
 | DeviceSecret | `device_secret` / `deviceSecret` / `devSecret` / `device key` / `DS=` | critical |
 | ProductKey | `product_key` / `productKey` / `prodKey` / `PK=` | low |
-| DeviceName | `device_name` / `deviceName` / `device name` / `client_id` / `DN=` | medium |
+| DeviceName | `device_name` / `deviceName` / `device name` / `DN=` | medium |
+
+**为什么不认 `client_id`**：MQTT 客户端标识是协议层连接 ID，语义上不是设备名，值常是 `gw-7f3a91` 这类 9 位短标识，在应用日志里遍地都是；按 DeviceName 归类会产生大量低价值命中，因此从规则里移除。
 
 **缩写为什么需要语境**：`PK` / `DN` / `DS` 在通用日志里可能是 primary key、
 LDAP distinguished name、data source。规则把缩写的基础置信度压到默认阈值以下，

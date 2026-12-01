@@ -175,6 +175,11 @@ NEGATIVE: list[tuple[str, str, str]] = [
     ("placeholder", "尖括号占位", 'password = "<YOUR_PASSWORD>"'),
     ("placeholder", "官方示例 key", "AKIAIOSFODNN7EXAMPLE"),
     ("placeholder", "changeme", "api_key: changeme123456789"),
+    # 占位词写在「值内部」（真实语料 api-reference.md L20 形态）：值符合
+    # token 字符集，前缀/alpha/示例语境三道判据都够不着
+    ("placeholder", "值内占位词", "X-Device-Token: dt_YOUR_TOKEN_HERE"),
+    ("placeholder", "CHANGE_ME 分段", "device_secret: CHANGE_ME"),
+    ("placeholder", "your-secret-here", "device_secret: your-secret-here"),
     # 顺序 / 键盘串
     ("sequential", "abcdef+数字", "secret_key = abcdefghijklmnopqrstuvwxyz0123456789"),
     ("sequential", "数字递增", "api_key = 12345678901234567890123456789012"),
@@ -204,6 +209,9 @@ NEGATIVE: list[tuple[str, str, str]] = [
     ("misc", "IPv6", "addr = 2001:0db8:85a3:0000:0000:8a2e:0370:7334"),
     ("misc", "广播 MAC", "mac = ff:ff:ff:ff:ff:ff"),
     ("misc", "策略词", "密码策略: 8位以上  密钥管理: 见文档"),
+    # MQTT 客户端标识不是设备名（真实语料 apm-export.json L28 / app.log L3）
+    ("misc", "MQTT client_id", '{"mqtt": {"client_id": "gw-7f3a91"}}'),
+    ("misc", "client_id 裸写", "mqtt connect client_id: gw-7f3a91"),
 ]
 
 # ---------------------------------------------------------------- 真阳性对照
@@ -462,6 +470,15 @@ class TestFalsePositiveUtilities(unittest.TestCase):
         for v in ("PleaseEnterYourDeviceName", "EnterYourDeviceNameHere",
                   "YourDeviceNameGoesHere"):
             self.assertTrue(U.is_placeholder_phrase(v), v)
+
+    def test_placeholder_segment_is_detected(self):
+        """占位词写在值内部（带前缀/分隔符），前缀与 alpha 判据都够不着。"""
+        for v in ("dt_YOUR_TOKEN_HERE", "CHANGE_ME", "your-secret-here"):
+            self.assertTrue(U.has_placeholder_segment(v), v)
+            self.assertTrue(U.looks_placeholder(v), v)
+        # 单段占位词不足以判定，否则 my-token-2026 这类变量名会被误伤
+        for v in ("my-token-2026", "gw-7f3a91", "user-here-01"):
+            self.assertFalse(U.has_placeholder_segment(v), v)
 
     def test_real_values_not_flagged(self):
         """关键：真凭据形状的值绝不能被新判据判成占位/顺序/提示语。"""

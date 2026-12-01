@@ -109,7 +109,10 @@ IOT_RULES: tuple[Rule, ...] = (
     Rule(
         id="iot-device-name",
         entity="IOT_DEVICE_NAME",
-        pattern=r"(?i)(?:device" + _KSEP + r"name|dev" + _KSEP + r"name|client" + _KSEP + r"id)" + _VAL,
+        # 刻意不认 client_id：MQTT 客户端标识是协议层连接 ID，语义上不是
+        # 「设备名」这一 PII 实体，值常是 gw-7f3a91 这类 9 位短标识，
+        # 在应用日志里遍地都是（实测 3 处 0.84~0.97 误报）。
+        pattern=r"(?i)(?:device" + _KSEP + r"name|dev" + _KSEP + r"name)" + _VAL,
         risk=R.MEDIUM,
         base_confidence=0.84,
         category=DEVICE,
@@ -118,7 +121,7 @@ IOT_RULES: tuple[Rule, ...] = (
         context_keywords=_TRIPLET_CTX,
         context_window=160,
         remediation=_DEVICE_REMEDIATION,
-        note="IoT DeviceName：支持 `device name:xxx` 空格写法与指针箭头前缀",
+        note="IoT DeviceName：支持 `device name:xxx` 空格写法与指针箭头前缀；不含 client_id",
     ),
 
     # ==================== 两字母缩写（必须有同行 IoT 语境）====================
